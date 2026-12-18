@@ -16,6 +16,8 @@
 #define GMK67_KEEPALIVE_MS      1500
 #define GMK67_RECONNECT_MS      1500
 #define GMK67_STREAM_GRACE_MS   3
+#define GMK67_CAPS_POLL_MS      50
+#define GMK67_CAPS_LIGHT_INDEX  55
 
 static std::string FindGMK67HidrawPath()
 {
@@ -95,6 +97,56 @@ static std::string FindGMK67HidrawPath()
     return(found);
 }
 
+static std::string FindGMK67CapsLockPath(const std::string& hidraw_dev_path)
+{
+    std::size_t slash = hidraw_dev_path.rfind('/');
+    if(slash == std::string::npos)
+    {
+        return("");
+    }
+    std::string hidraw_name = hidraw_dev_path.substr(slash + 1);
+    std::string input_root  = "/sys/class/hidraw/" + hidraw_name + "/device/input";
+
+    DIR* idir = opendir(input_root.c_str());
+    if(!idir)
+    {
+        return("");
+    }
+
+    std::string found;
+    struct dirent* ient;
+    while((ient = readdir(idir)) != nullptr && found.empty())
+    {
+        std::string iname = ient->d_name;
+        if(iname.rfind("input", 0) != 0)
+        {
+            continue;
+        }
+
+        std::string sub_path = input_root + "/" + iname;
+        DIR* ldir = opendir(sub_path.c_str());
+        if(!ldir)
+        {
+            continue;
+        }
+        struct dirent* lent;
+        while((lent = readdir(ldir)) != nullptr)
+        {
+            std::string lname = lent->d_name;
+            const std::string suffix = "::capslock";
+            if(lname.size() >= suffix.size() && lname.compare(lname.size() - suffix.size(), suffix.size(), suffix) == 0)
+            {
+                found = sub_path + "/" + lname + "/brightness";
+                break;
+            }
+        }
+        closedir(ldir);
+    }
+
+    closedir(idir);
+    return(found);
+}
+
 GMK67Device::GMK67Device(unsigned int frame_interval_ms,
                          unsigned int live_pages,
                          unsigned int stagger_us,
@@ -104,6 +156,7 @@ GMK67Device::GMK67Device(unsigned int frame_interval_ms,
     , pipeline_stagger_us(std::clamp<unsigned int>(stagger_us, 400, 1800))
     , on_connection(connection_callback)
     , fds({ -1, -1 })
+    , caps_fd(-1)
     , next_slot(0)
     , pipeline_active(false)
     , pipeline_ok(true)
@@ -182,6 +235,11 @@ bool GMK67Device::Open()
 
     fds[0] = fd0;
     fds[1] = fd1;
+    std::string caps_path = FindGMK67CapsLockPath(path);
+    if(!caps_path.empty())
+    {
+        caps_fd = ::open(caps_path.c_str(), O_RDONLY);
+    }
     next_slot = 0;
     pipeline_active = false;
     pipeline_ok = true;
@@ -202,10 +260,25 @@ void GMK67Device::Close()
             fds[i] = -1;
         }
     }
+    if(caps_fd >= 0)
+    {
+        ::close(caps_fd);
+        caps_fd = -1;
+    }
     {
         std::lock_guard<std::mutex> guard(lock);
         dev_path.clear();
     }
+}
+
+bool GMK67Device::IsCapsLockOn() const
+{
+    if(caps_fd < 0)
+    {
+        return(false);
+    }
+    char ch = '0';
+    return(::pread(caps_fd, &ch, 1, 0) == 1 && ch == '1');
 }
 
 void GMK67Device::IoWorker(int slot_idx)
@@ -389,6 +462,26 @@ bool GMK67Device::WriteLivePipelined(const std::vector<std::uint8_t>& frame)
     const std::uint8_t sync[] = { 0x04, 0x02 };
     const std::uint8_t live[] = { 0x04, 0x20, 0, 0, 0, 0, 0, 0, (std::uint8_t)live_page_count };
 
+    /* While Caps Lock is active, the GMK67 firmware periodically forces LED 55 to raw white.
+       Match raw white (254, 254, 254) on LED 55 in outgoing live frames to eliminate flickering. */
+    std::vector<std::uint8_t> patched;
+    const std::vector<std::uint8_t>* tx_frame = &frame;
+    if(IsCapsLockOn())
+    {
+        patched = frame;
+        for(std::size_t off = 0; off + 3 < patched.size(); off += 4)
+        {
+            if(patched[off] == GMK67_CAPS_LIGHT_INDEX)
+            {
+                patched[off + 1] = 254;
+                patched[off + 2] = 254;
+                patched[off + 3] = 254;
+                break;
+            }
+        }
+        tx_frame = &patched;
+    }
+
     if(!SubmitPipelined(false, sync, sizeof(sync))
        || !SubmitPipelined(false, live, sizeof(live))
        || !SubmitPipelined(true, nullptr, 0))
@@ -396,10 +489,10 @@ bool GMK67Device::WriteLivePipelined(const std::vector<std::uint8_t>& frame)
         return(false);
     }
 
-    std::size_t max_pages = std::min<std::size_t>(live_page_count, frame.size() / GMK67_PACKET_LEN);
+    std::size_t max_pages = std::min<std::size_t>(live_page_count, tx_frame->size() / GMK67_PACKET_LEN);
     for(std::size_t page = 0; page < max_pages; page++)
     {
-        if(!SubmitPipelined(false, frame.data() + page * GMK67_PACKET_LEN, GMK67_PACKET_LEN))
+        if(!SubmitPipelined(false, tx_frame->data() + page * GMK67_PACKET_LEN, GMK67_PACKET_LEN))
         {
             return(false);
         }
@@ -485,6 +578,8 @@ void GMK67Device::WorkerThread()
 {
     std::unique_lock<std::mutex> guard(lock);
     auto last_live_sent = std::chrono::steady_clock::now();
+    auto last_presence_check = last_live_sent;
+    bool last_caps_state = IsCapsLockOn();
 
     while(!stop)
     {
@@ -542,7 +637,9 @@ void GMK67Device::WorkerThread()
             bool need_keepalive = (in_direct_mode && !last_live.empty());
             if(need_keepalive)
             {
-                auto wake_at = last_live_sent + std::chrono::milliseconds(GMK67_KEEPALIVE_MS);
+                auto keepalive_at = last_live_sent + std::chrono::milliseconds(GMK67_KEEPALIVE_MS);
+                auto poll_at      = std::chrono::steady_clock::now() + std::chrono::milliseconds(GMK67_CAPS_POLL_MS);
+                auto wake_at      = (caps_fd >= 0 && poll_at < keepalive_at) ? poll_at : keepalive_at;
                 cv.wait_until(guard, wake_at, [this] {
                     return(stop || live_pending || save_pending || mode_pending);
                 });
@@ -570,8 +667,9 @@ void GMK67Device::WorkerThread()
 
         if(!do_mode && !do_save && !do_live && in_direct_mode && !last_live.empty())
         {
+            bool cur_caps = IsCapsLockOn();
             auto now = std::chrono::steady_clock::now();
-            if(now - last_live_sent >= std::chrono::milliseconds(GMK67_KEEPALIVE_MS))
+            if(cur_caps != last_caps_state || now - last_live_sent >= std::chrono::milliseconds(GMK67_KEEPALIVE_MS))
             {
                 do_live = true;
                 live_frame = last_live;
@@ -581,18 +679,23 @@ void GMK67Device::WorkerThread()
 
         if(!do_mode && !do_save && !do_live)
         {
-            guard.unlock();
-            if(FindGMK67HidrawPath().empty())
+            auto now = std::chrono::steady_clock::now();
+            if(now - last_presence_check >= std::chrono::milliseconds(GMK67_RECONNECT_MS))
             {
-                DrainPipeline();
-                Close();
-                connected = false;
-                if(on_connection)
+                last_presence_check = now;
+                guard.unlock();
+                if(FindGMK67HidrawPath().empty())
                 {
-                    on_connection(false);
+                    DrainPipeline();
+                    Close();
+                    connected = false;
+                    if(on_connection)
+                    {
+                        on_connection(false);
+                    }
                 }
+                guard.lock();
             }
-            guard.lock();
             continue;
         }
 
@@ -618,6 +721,7 @@ void GMK67Device::WorkerThread()
         }
         if(ok && do_live)
         {
+            last_caps_state = IsCapsLockOn();
             ok = WriteLivePipelined(live_frame);
             if(ok)
             {

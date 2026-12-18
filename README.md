@@ -12,6 +12,7 @@ This is a Linux plugin for OpenRGB 1.1+ (Plugin API v5, Qt6) that adds per-key l
 - Includes a 5x15 (66-key) matrix map that works with the OpenRGB Effects Plugin and Visual Map Plugin.
 - Supports the 19 built-in hardware effects, an Off mode, and manual save to onboard flash (`Save to Device`).
 - Provides live white balance and gamma calibration sliders inside OpenRGB under the Information tab.
+- Tracks the kernel Caps Lock LED state so Direct mode matches the firmware's white Caps Lock indicator instead of flickering against it, then restores the OpenRGB color when Caps Lock turns off.
 - Checks both VID:PID `05AC:024F` and the HFD 64-byte Feature Report descriptor (`95 40 75 08 b1 02`) so real Apple keyboards sharing `05AC:024F` are ignored. The plugin reconnects automatically if the keyboard is unplugged and plugged back in.
 
 ## Requirements

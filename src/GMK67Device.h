@@ -48,6 +48,7 @@ private:
 
     bool            Open();
     void            Close();
+    bool            IsCapsLockOn() const;
     void            IoWorker(int slot_idx);
     bool            SubmitPipelined(bool is_read, const std::uint8_t* data, std::size_t len);
     bool            DrainPipeline();
@@ -67,6 +68,7 @@ private:
     std::function<void(bool)>   on_connection;
 
     std::array<int, 2>          fds;
+    int                         caps_fd;
     std::array<IoSlot, 2>       io_slots;
     std::array<std::thread, 2>  io_workers;
     int                         next_slot;
