@@ -13,7 +13,7 @@
 #include <QVBoxLayout>
 
 #ifndef GMK67_PLUGIN_VERSION
-#define GMK67_PLUGIN_VERSION "0.3.0"
+#define GMK67_PLUGIN_VERSION "0.1.0"
 #endif
 
 #ifndef GMK67_PLUGIN_COMMIT
