@@ -1,0 +1,8 @@
+build/
+OpenRGB/
+*.so
+*.o
+*.user
+.DS_Store
+.vscode/
+.idea/

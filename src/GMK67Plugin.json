@@ -1,0 +1,6 @@
+{
+    "Id": "org.openrgb.gmk67",
+    "OpenRGBPluginAPIVersion": 5,
+    "Name": "Zuoya GMK67",
+    "Description": "Per-key 60+ FPS lighting & calibration for Zuoya GMK67 (05AC:024F, hfd.cn) on stock firmware"
+}

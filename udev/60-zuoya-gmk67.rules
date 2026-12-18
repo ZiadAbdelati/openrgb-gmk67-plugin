@@ -1,0 +1,2 @@
+# Grant logged-in desktop user rw access to Zuoya GMK67 (hfd.cn, 05ac:024f) hidraw nodes
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="05ac", ATTRS{idProduct}=="024f", ATTRS{manufacturer}=="hfd.cn", MODE="0660", TAG+="uaccess"
